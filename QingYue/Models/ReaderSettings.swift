@@ -140,7 +140,7 @@ public enum AIProviderPreset: String, Codable, CaseIterable, Identifiable, Senda
 
     public var defaultModel: String {
         switch self {
-        case .gemini: return "gemini-2.5-flash"
+        case .gemini: return "gemini-3.5-flash"
         case .deepseek: return "deepseek-chat"
         case .siliconflow: return "Qwen/Qwen2.5-7B-Instruct"
         case .customOpenAI: return "gpt-4o-mini"
@@ -227,6 +227,8 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
     public var customFilters: [String] = []
     /// AI 乱码精校配置（支持 Gemini 官方 API 与 OpenAI 兼容接口）
     public var aiAutoFixOnDetect: Bool = false
+    /// 开启“每章自动全章 AI 精校”的站点域名（专治正常汉字互换型字体反爬）
+    public var aiFullChapterHosts: [String] = []
     public var aiProvider: AIProviderPreset = .gemini
     public var aiBaseURL: String = AIProviderPreset.gemini.defaultBaseURL
     public var aiModel: String = AIProviderPreset.gemini.defaultModel
@@ -264,6 +266,7 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
         case autoEnterGlobal
         case customFilters
         case aiAutoFixOnDetect
+        case aiFullChapterHosts
         case aiProvider
         case aiBaseURL
         case aiModel
@@ -301,10 +304,26 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
         autoEnterGlobal = try c.decodeIfPresent(Bool.self, forKey: .autoEnterGlobal) ?? false
         customFilters = try c.decodeIfPresent([String].self, forKey: .customFilters) ?? []
         aiAutoFixOnDetect = try c.decodeIfPresent(Bool.self, forKey: .aiAutoFixOnDetect) ?? false
+        aiFullChapterHosts = try c.decodeIfPresent([String].self, forKey: .aiFullChapterHosts) ?? []
         aiProvider = try c.decodeIfPresent(AIProviderPreset.self, forKey: .aiProvider) ?? .gemini
         aiBaseURL = try c.decodeIfPresent(String.self, forKey: .aiBaseURL) ?? aiProvider.defaultBaseURL
         aiModel = try c.decodeIfPresent(String.self, forKey: .aiModel) ?? aiProvider.defaultModel
         aiAPIKey = try c.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? ""
+    }
+
+    public func isFullChapterAIEnabled(forHost host: String) -> Bool {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        return aiFullChapterHosts.contains(normalized)
+    }
+
+    public mutating func setFullChapterAI(enabled: Bool, forHost host: String) {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        aiFullChapterHosts.removeAll { $0.lowercased() == normalized }
+        if enabled {
+            aiFullChapterHosts.append(normalized)
+        }
     }
 
     /// 遮罩不透明度（0.0 ~ 0.65）

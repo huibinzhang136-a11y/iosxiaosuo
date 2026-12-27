@@ -194,4 +194,50 @@ final class BookshelfAndSettingsTests: XCTestCase {
         XCTAssertEqual(decoded.charset, "gb18030")
         XCTAssertTrue(decoded.html.contains("凡人修仙传正文内容"))
     }
+
+    func testAIProofreadSwapsPayloadAndFullChapterBatchingCoverage() {
+        let raw = """
+        ```json
+        {"swaps":{"渠":"人","欠":"命","亏":"题","亢":"地","并":"承","净":"静","无效多字":"忽略"},"fixes":[{"id": 0, "text": "相原面无表情地道：全世界的人都有可能冤枉我二婶，但相家人不会。"}, {"id": 4, "text": "我没有办法回答你的问题，一切都是为了家族的使命。"}]}
+        ```
+        """
+        let payload = AIProofreadService.parseProofreadPayload(raw)
+        XCTAssertEqual(payload.swaps["渠"], "人")
+        XCTAssertEqual(payload.swaps["欠"], "命")
+        XCTAssertEqual(payload.swaps["亏"], "题")
+        XCTAssertNil(payload.swaps["无效多字"])
+        XCTAssertEqual(payload.fixes.count, 2)
+        XCTAssertEqual(payload.fixes[0].id, 0)
+
+        // 验证 5k 长章（150 个自然段）不会被旧版 96 段上限截断，100% 覆盖全部段落
+        let blocks: [(id: Int, text: String)] = (0..<150).map { idx in
+            (id: idx, text: "第\(idx)段：相临深吸一口气，缓缓在海水里挺直身姿，低声道我不会背弃家族的使欠与并诺。")
+        }
+        let targetSet = Set(blocks.map(\.id))
+        let batches = AIProofreadService.buildBatches(textBlocks: blocks, targetSet: targetSet, forceFullChapter: true)
+        let coveredIDs = Set(batches.flatMap { $0.filter(\.isTarget).map(\.id) })
+        XCTAssertEqual(coveredIDs.count, 150)
+        XCTAssertGreaterThanOrEqual(batches.count, 3)
+    }
+
+    func testFullChapterAIHostSettingsAndCoreSwapDetection() {
+        var settings = ReaderSettings()
+        XCTAssertFalse(settings.isFullChapterAIEnabled(forHost: "m.example.com"))
+        settings.setFullChapterAI(enabled: true, forHost: "M.Example.COM")
+        XCTAssertTrue(settings.isFullChapterAIEnabled(forHost: "m.example.com"))
+        settings.setFullChapterAI(enabled: false, forHost: "m.example.com")
+        XCTAssertFalse(settings.isFullChapterAIEnabled(forHost: "m.example.com"))
+
+        // 超过 1200 字且完全缺失“的”和“了”的长章应检出 possibleFontSwap
+        let swappedBlocks = (0..<40).map { _ in
+            ContentBlock.text("相原平净问亢道我不会背弃家族使欠也不会辜负家族并诺全宇宙渠都会记住今日")
+        }
+        let swappedChapter = NovelChapter(
+            url: "https://ex.com/455.html",
+            title: "第455章",
+            bookTitle: "测试",
+            blocks: swappedBlocks
+        )
+        XCTAssertEqual(GarbledTextDetector.analyze(chapter: swappedChapter).kind, .possibleFontSwap)
+    }
 }

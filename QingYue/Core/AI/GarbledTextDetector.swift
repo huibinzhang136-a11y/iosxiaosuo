@@ -13,6 +13,7 @@ public struct ParagraphAnomaly: Equatable, Sendable {
 public enum ChapterQualityKind: Equatable, Sendable {
     case clean
     case localNoiseOrCorruption
+    case possibleFontSwap
     case possibleEncodingError
     case possibleFontEncryption
 }
@@ -55,6 +56,9 @@ public enum GarbledTextDetector {
         converter: ChineseConverter = .shared
     ) -> ChapterQualityReport {
         var totalChars = 0
+        var totalCJKChars = 0
+        var countDe = 0
+        var countLe = 0
         var totalReplacement = 0
         var totalPUA = 0
         var totalMojibake = 0
@@ -76,6 +80,11 @@ public enum GarbledTextDetector {
 
             for scalar in trimmed.unicodeScalars {
                 let v = scalar.value
+                if (0x4E00...0x9FFF).contains(v) {
+                    totalCJKChars += 1
+                    if v == 0x7684 { countDe += 1 } // 的
+                    if v == 0x4E86 { countLe += 1 } // 了
+                }
                 if v == 0xFFFD {
                     replacementCount += 1
                 } else if (v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D) || v == 0x7F {
@@ -118,7 +127,15 @@ public enum GarbledTextDetector {
             }
         }
 
-        guard !anomalies.isEmpty else {
+        if anomalies.isEmpty {
+            // 零误判检测：超过 1200 个汉字的长章若完全缺失最高频核心字“的”或“了”，极可能是整章汉字互换型字体反爬
+            if totalCJKChars >= 1200 && (countDe == 0 || countLe == 0) {
+                return ChapterQualityReport(
+                    kind: .possibleFontSwap,
+                    anomalousParagraphs: [],
+                    summary: "疑似网站字体换字反爬（核心常用字异常缺失），建议执行「AI 全章深度精校」并开启本站自动精校"
+                )
+            }
             return .clean
         }
 

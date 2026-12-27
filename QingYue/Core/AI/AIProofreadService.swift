@@ -27,44 +27,176 @@ public struct AIProofreadResult: Sendable {
     public let chapter: NovelChapter
     public let fixedCount: Int
     public let inspectedCount: Int
+    public let detectedSwaps: [String: String]
+    public let batchCount: Int
+
+    public init(
+        chapter: NovelChapter,
+        fixedCount: Int,
+        inspectedCount: Int,
+        detectedSwaps: [String: String] = [:],
+        batchCount: Int = 0
+    ) {
+        self.chapter = chapter
+        self.fixedCount = fixedCount
+        self.inspectedCount = inspectedCount
+        self.detectedSwaps = detectedSwaps
+        self.batchCount = batchCount
+    }
+}
+
+public struct AIProofreadBatchItem: Equatable, Sendable {
+    public let id: Int
+    public let text: String
+    public let isTarget: Bool
+
+    public init(id: Int, text: String, isTarget: Bool) {
+        self.id = id
+        self.text = text
+        self.isTarget = isTarget
+    }
 }
 
 /// 通用 AI 乱码精校服务：原生支持 Google Gemini API 与 OpenAI 兼容协议（DeepSeek / 硅基流动 / 自定义反代）
+/// 专门强化针对中文小说站「正常汉字互换型字体反爬」（如 人→渠、地→亢、命→欠、题→亏、承→并、静→净）的两步推理与全章覆盖
 public final class AIProofreadService: @unchecked Sendable {
     public static let shared = AIProofreadService()
 
     private let session: URLSession
+    private let proofreadStoreLock = NSLock()
+    private static let proofreadURLsDefaultsKey = "qingyue.ai.proofread_urls.v1"
+    private static let maxStoredProofreadURLs = 600
 
     public init(session: URLSession? = nil) {
         if let session {
             self.session = session
         } else {
             let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 35
-            config.timeoutIntervalForResource = 60
+            config.timeoutIntervalForRequest = 65
+            config.timeoutIntervalForResource = 240
             self.session = URLSession(configuration: config)
         }
     }
 
-    private static let systemPrompt = """
-    你是严谨的中文网络小说文本校对助手。你的唯一任务是修复文本中的乱码、错别字、和谐星号（*）、拼音代字、残留 HTML 实体（如 &nbsp;）和夹杂在句子中间的网站水印。
-    严格规则：
-    1. 绝对禁止改写正常文笔、扩写剧情、删减正常对话或修改人物地名。
-    2. 只输出标记了 [FIX id=数字] 且确实需要修改的段落；完全正常的段落不要输出。
-    3. 标记为 [CTX] 的段落仅作上下文参考，不要输出。
-    4. 严格输出纯 JSON 对象，不要附加任何解释或 Markdown 文本，格式：
-    {"fixes":[{"id": 段落编号, "text": "修复后的完整段落文本"}]}
-    如果没有需要修改的段落，返回 {"fixes":[]}。
+    /// 跨重启记录已完成 AI 精校的章节 URL，防止对已缓存的干净章节重复消耗额度
+    public func hasProofreadChapter(urlKey: String) -> Bool {
+        proofreadStoreLock.lock()
+        defer { proofreadStoreLock.unlock() }
+        let list = UserDefaults.standard.stringArray(forKey: Self.proofreadURLsDefaultsKey) ?? []
+        return list.contains(urlKey)
+    }
+
+    public func markChapterProofread(urlKey: String) {
+        proofreadStoreLock.lock()
+        defer { proofreadStoreLock.unlock() }
+        var list = UserDefaults.standard.stringArray(forKey: Self.proofreadURLsDefaultsKey) ?? []
+        list.removeAll { $0 == urlKey }
+        list.append(urlKey)
+        if list.count > Self.maxStoredProofreadURLs {
+            list.removeFirst(list.count - Self.maxStoredProofreadURLs)
+        }
+        UserDefaults.standard.set(list, forKey: Self.proofreadURLsDefaultsKey)
+    }
+
+    public func unmarkChapterProofread(urlKey: String) {
+        proofreadStoreLock.lock()
+        defer { proofreadStoreLock.unlock() }
+        var list = UserDefaults.standard.stringArray(forKey: Self.proofreadURLsDefaultsKey) ?? []
+        list.removeAll { $0 == urlKey }
+        UserDefaults.standard.set(list, forKey: Self.proofreadURLsDefaultsKey)
+    }
+
+    private static let fullChapterSystemPrompt = """
+    你是极其严谨的中文网络小说校对与反爬乱字还原专家。
+    许多中文小说网站存在「字体反爬换字混淆」：整章把若干常见汉字系统性地替换成了其他看似正常的汉字（例如把“人”换成“渠”、“地”换成“亢”、“命”换成“欠”、“题”换成“亏”、“承”换成“并”、“静”换成“净”，导致出现“全世界的渠、相家渠、面无表情亢道、平净问道、问亏、使欠、并诺”等不通顺错字），同时可能夹杂错别字、和谐星号（*）、拼音代字、残留 HTML 实体（如 &nbsp;）或句中网站水印。
+
+    请严格按以下两步工作：
+    第一步：先通读全部段落，找出本章反复出现的「反爬换字映射」（如 渠->人、欠->命、亏->题、亢->地、并->承、净->静），写入 JSON 的 "swaps" 对象（格式 {"错字":"正字"}；若本章没有系统换字则填 {}）。
+    第二步：逐段仔细核对每一个标记了 [FIX id=数字] 的段落，结合词义与上下文语境修复所有反爬换字、错别字、星号/拼音代字、HTML 实体与句中水印：
+    1. 必须结合词义判断，切忌机械全替！例如若“并”替代了“承”，则“并诺”改为“承诺”，但原本正确的“并没有/并且”必须保留原字；“平净问道”改为“平静问道”，但“干净”保留原字。
+    2. 不要把明显是被换字的常用字误当成专有名词（如“全世界的渠、相家渠”显然是“人”被换成了“渠”，应改为“全世界的人、相家人”）。
+    3. 绝对禁止润色正常文笔、扩写剧情、删减对话或改动真正的人物姓氏/地名/功法名。
+    4. 只输出确实发生修改的 [FIX id=数字] 段落；完全无误的段落不要输出；[CTX] 段落仅作参考不要输出。
+
+    严格输出纯 JSON 对象，不要附加任何解释或 Markdown 代码块，格式：
+    {"swaps":{"错字":"正字"},"fixes":[{"id": 段落编号, "text": "修复后的完整段落文本"}]}
+    如果没有任何需要修改的段落，返回 {"swaps":{},"fixes":[]}。
     """
 
+    private static let targetedSystemPrompt = """
+    你是严谨的中文网络小说文本校对助手。你的唯一任务是修复文本中的乱码、字体反爬错字、错别字、和谐星号（*）、拼音代字、残留 HTML 实体（如 &nbsp;）和夹杂在句子中间的网站水印。
+    严格规则：
+    1. 绝对禁止改写正常文笔、扩写剧情、删减正常对话或修改真正的人物地名。
+    2. 若发现明显的字形替换错字（如 使欠->使命、问亏->问题、并诺->承诺、相家渠->相家人、平净->平静、亢道->地道），请一并结合语境修复并在 swaps 中记录。
+    3. 只输出标记了 [FIX id=数字] 且确实需要修改的段落；完全正常的段落不要输出；[CTX] 段落仅作上下文参考不要输出。
+    4. 严格输出纯 JSON 对象，不要附加任何解释或 Markdown 文本，格式：
+    {"swaps":{},"fixes":[{"id": 段落编号, "text": "修复后的完整段落文本"}]}
+    如果没有需要修改的段落，返回 {"swaps":{},"fixes":[]}。
+    """
+
+    /// 按字数与段落数智能分批，彻底移除旧版 24 段/4 批（最多 96 段）的截断上限
+    public static func buildBatches(
+        textBlocks: [(id: Int, text: String)],
+        targetSet: Set<Int>,
+        forceFullChapter: Bool
+    ) -> [[AIProofreadBatchItem]] {
+        let maxCharsPerBatch = forceFullChapter ? 2400 : 2200
+        let maxItemsPerBatch = forceFullChapter ? 65 : 40
+        let maxBatches = forceFullChapter ? 14 : 6
+
+        var batches: [[AIProofreadBatchItem]] = []
+        var currentBatch: [AIProofreadBatchItem] = []
+        var currentChars = 0
+        var includedIDsInBatch = Set<Int>()
+
+        for (pos, entry) in textBlocks.enumerated() where targetSet.contains(entry.id) {
+            var localSlice: [AIProofreadBatchItem] = []
+            if !forceFullChapter, pos > 0 {
+                let prev = textBlocks[pos - 1]
+                if !includedIDsInBatch.contains(prev.id) {
+                    localSlice.append(AIProofreadBatchItem(id: prev.id, text: prev.text, isTarget: targetSet.contains(prev.id)))
+                }
+            }
+            if !includedIDsInBatch.contains(entry.id) {
+                localSlice.append(AIProofreadBatchItem(id: entry.id, text: entry.text, isTarget: true))
+            }
+            if !forceFullChapter, pos + 1 < textBlocks.count {
+                let next = textBlocks[pos + 1]
+                if !includedIDsInBatch.contains(next.id) {
+                    localSlice.append(AIProofreadBatchItem(id: next.id, text: next.text, isTarget: targetSet.contains(next.id)))
+                }
+            }
+
+            let addedChars = localSlice.reduce(0) { $0 + $1.text.count }
+            if !currentBatch.isEmpty && (currentChars + addedChars > maxCharsPerBatch || currentBatch.count + localSlice.count > maxItemsPerBatch) {
+                batches.append(currentBatch)
+                currentBatch = []
+                currentChars = 0
+                includedIDsInBatch.removeAll()
+            }
+            for item in localSlice {
+                if !includedIDsInBatch.contains(item.id) {
+                    currentBatch.append(item)
+                    includedIDsInBatch.insert(item.id)
+                    currentChars += item.text.count
+                }
+            }
+        }
+        if !currentBatch.isEmpty {
+            batches.append(currentBatch)
+        }
+        return Array(batches.prefix(maxBatches))
+    }
+
     /// 对当前章节执行 AI 精校：
-    /// - 默认仅将检测到异常的段落（附带前后各 1 段上下文）发给 AI，省流量且 100% 保护正常段落
-    /// - `forceFullChapter == true` 时分批校对全章（适合肉眼发现错别字但本地未标红的情况）
+    /// - `forceFullChapter == false`：仅校对本地检出的异常段落（带上下文）
+    /// - `forceFullChapter == true`：全章无截断分批精校，并把前批识别出的字体反爬换字表传递给后续批次保持整章一致
     public func proofreadChapter(
         _ chapter: NovelChapter,
         settings: ReaderSettings,
         report: ChapterQualityReport,
-        forceFullChapter: Bool
+        forceFullChapter: Bool,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> AIProofreadResult {
         let apiKey = settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !apiKey.isEmpty else { throw AIProofreadError.missingAPIKey }
@@ -83,67 +215,25 @@ public final class AIProofreadService: @unchecked Sendable {
             return AIProofreadResult(chapter: chapter, fixedCount: 0, inspectedCount: 0)
         }
 
-        let targetIDs: [Int]
-        if !forceFullChapter && !report.anomalousParagraphs.isEmpty {
-            targetIDs = report.anomalousParagraphs.map(\.blockIndex)
-        } else {
-            targetIDs = textBlocks.map(\.id)
-        }
+        let useFullChapter = forceFullChapter || report.anomalousParagraphs.isEmpty
+        let targetIDs: [Int] = useFullChapter
+            ? textBlocks.map(\.id)
+            : report.anomalousParagraphs.map(\.blockIndex)
         let targetSet = Set(targetIDs)
 
-        // 构建分批请求，每批控制在 ~2200 字以内确保速度与稳定性
-        var batches: [[(id: Int, text: String, isTarget: Bool)]] = []
-        var currentBatch: [(id: Int, text: String, isTarget: Bool)] = []
-        var currentChars = 0
-        var includedIDsInBatch = Set<Int>()
-
-        for (pos, entry) in textBlocks.enumerated() where targetSet.contains(entry.id) {
-            var localSlice: [(id: Int, text: String, isTarget: Bool)] = []
-            if !forceFullChapter {
-                if pos > 0 {
-                    let prev = textBlocks[pos - 1]
-                    if !includedIDsInBatch.contains(prev.id) {
-                        localSlice.append((prev.id, prev.text, targetSet.contains(prev.id)))
-                    }
-                }
-            }
-            if !includedIDsInBatch.contains(entry.id) {
-                localSlice.append((entry.id, entry.text, true))
-            }
-            if !forceFullChapter {
-                if pos + 1 < textBlocks.count {
-                    let next = textBlocks[pos + 1]
-                    if !includedIDsInBatch.contains(next.id) {
-                        localSlice.append((next.id, next.text, targetSet.contains(next.id)))
-                    }
-                }
-            }
-
-            let addedChars = localSlice.reduce(0) { $0 + $1.text.count }
-            if !currentBatch.isEmpty && (currentChars + addedChars > 2200 || currentBatch.count >= 24) {
-                batches.append(currentBatch)
-                currentBatch = []
-                currentChars = 0
-                includedIDsInBatch.removeAll()
-            }
-            for item in localSlice {
-                if !includedIDsInBatch.contains(item.id) {
-                    currentBatch.append(item)
-                    includedIDsInBatch.insert(item.id)
-                    currentChars += item.text.count
-                }
-            }
-        }
-        if !currentBatch.isEmpty {
-            batches.append(currentBatch)
-        }
-
-        // 限制单次最多 4 批（覆盖超长万字章），防止意外消耗过多额度
-        let cappedBatches = Array(batches.prefix(4))
+        let batches = Self.buildBatches(
+            textBlocks: textBlocks,
+            targetSet: targetSet,
+            forceFullChapter: useFullChapter
+        )
         var appliedFixes: [Int: String] = [:]
+        var accumulatedSwaps: [String: String] = [:]
         let originalByID = Dictionary(uniqueKeysWithValues: textBlocks.map { ($0.id, $0.text) })
+        let promptTemplate = useFullChapter ? Self.fullChapterSystemPrompt : Self.targetedSystemPrompt
 
-        for batch in cappedBatches {
+        for (batchIdx, batch) in batches.enumerated() {
+            onProgress?(batchIdx + 1, batches.count)
+
             var lines: [String] = []
             for item in batch {
                 if item.isTarget {
@@ -152,15 +242,31 @@ public final class AIProofreadService: @unchecked Sendable {
                     lines.append("[CTX] \(item.text)")
                 }
             }
-            let userPrompt = "请校对以下段落中标记为 [FIX id=数字] 的内容并按 JSON 返回需要修复的段落：\n\n" + lines.joined(separator: "\n")
+
+            var header = "请校对以下段落中标记为 [FIX id=数字] 的内容并按 JSON 返回 swaps 与需要修复的 fixes："
+            if !accumulatedSwaps.isEmpty {
+                let hints = accumulatedSwaps
+                    .sorted { $0.key < $1.key }
+                    .map { "\($0.key)→\($0.value)" }
+                    .joined(separator: "、")
+                header += "\n\n【前文已发现的疑似反爬换字规律（仅供参考，请务必结合词义语境核验，切勿误改原本正确的词）】：\(hints)"
+            }
+            let userPrompt = header + "\n\n" + lines.joined(separator: "\n")
+
             let rawOutput = try await callModel(
-                systemPrompt: Self.systemPrompt,
+                systemPrompt: promptTemplate,
                 userPrompt: userPrompt,
                 settings: settings,
                 expectJSON: true
             )
-            let parsed = Self.parseFixesJSON(rawOutput)
-            for fix in parsed {
+            let payload = Self.parseProofreadPayload(rawOutput)
+            for (wrong, right) in payload.swaps {
+                if accumulatedSwaps[wrong] == nil {
+                    accumulatedSwaps[wrong] = right
+                }
+            }
+
+            for fix in payload.fixes {
                 guard targetSet.contains(fix.id),
                       let orig = originalByID[fix.id] else { continue }
                 let cleaned = fix.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -174,7 +280,13 @@ public final class AIProofreadService: @unchecked Sendable {
         }
 
         guard !appliedFixes.isEmpty else {
-            return AIProofreadResult(chapter: chapter, fixedCount: 0, inspectedCount: targetIDs.count)
+            return AIProofreadResult(
+                chapter: chapter,
+                fixedCount: 0,
+                inspectedCount: targetIDs.count,
+                detectedSwaps: accumulatedSwaps,
+                batchCount: batches.count
+            )
         }
 
         var updated = chapter
@@ -183,7 +295,13 @@ public final class AIProofreadService: @unchecked Sendable {
             newBlocks[idx] = .text(fixedText)
         }
         updated.blocks = newBlocks
-        return AIProofreadResult(chapter: updated, fixedCount: appliedFixes.count, inspectedCount: targetIDs.count)
+        return AIProofreadResult(
+            chapter: updated,
+            fixedCount: appliedFixes.count,
+            inspectedCount: targetIDs.count,
+            detectedSwaps: accumulatedSwaps,
+            batchCount: batches.count
+        )
     }
 
     /// 测试 API Key 与网络连通性
@@ -255,6 +373,7 @@ public final class AIProofreadService: @unchecked Sendable {
         ]
         if expectJSON {
             generationConfig["responseMimeType"] = "application/json"
+            generationConfig["maxOutputTokens"] = 8192
         }
 
         let payload: [String: Any] = [
@@ -270,7 +389,7 @@ public final class AIProofreadService: @unchecked Sendable {
             "generationConfig": generationConfig,
         ]
 
-        var request = URLRequest(url: url, timeoutInterval: 35)
+        var request = URLRequest(url: url, timeoutInterval: 65)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -327,7 +446,7 @@ public final class AIProofreadService: @unchecked Sendable {
             payload["response_format"] = ["type": "json_object"]
         }
 
-        var request = URLRequest(url: url, timeoutInterval: 35)
+        var request = URLRequest(url: url, timeoutInterval: 65)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -365,9 +484,13 @@ public final class AIProofreadService: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // MARK: - 强健 JSON 解析（兼容 Markdown 代码块包裹）
+    // MARK: - 强健 JSON 解析（兼容 Markdown 代码块包裹 + swaps 换字表提取）
 
     public static func parseFixesJSON(_ rawText: String) -> [(id: Int, text: String)] {
+        parseProofreadPayload(rawText).fixes
+    }
+
+    public static func parseProofreadPayload(_ rawText: String) -> (swaps: [String: String], fixes: [(id: Int, text: String)]) {
         var cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("```") {
             let lines = cleaned.components(separatedBy: .newlines)
@@ -383,24 +506,37 @@ public final class AIProofreadService: @unchecked Sendable {
         }
 
         guard let data = cleaned.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let fixes = root["fixes"] as? [[String: Any]] else {
-            return []
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ([:], [])
+        }
+
+        var swaps: [String: String] = [:]
+        if let rawSwaps = root["swaps"] as? [String: Any] {
+            for (k, v) in rawSwaps {
+                guard let val = v as? String else { continue }
+                let tk = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                let tv = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                if tk.count == 1, tv.count == 1, tk != tv {
+                    swaps[tk] = tv
+                }
+            }
         }
 
         var results: [(id: Int, text: String)] = []
-        for entry in fixes {
-            let idVal: Int?
-            if let intID = entry["id"] as? Int {
-                idVal = intID
-            } else if let strID = entry["id"] as? String, let parsed = Int(strID) {
-                idVal = parsed
-            } else {
-                idVal = nil
+        if let fixes = root["fixes"] as? [[String: Any]] {
+            for entry in fixes {
+                let idVal: Int?
+                if let intID = entry["id"] as? Int {
+                    idVal = intID
+                } else if let strID = entry["id"] as? String, let parsed = Int(strID) {
+                    idVal = parsed
+                } else {
+                    idVal = nil
+                }
+                guard let id = idVal, let text = entry["text"] as? String else { continue }
+                results.append((id: id, text: text))
             }
-            guard let id = idVal, let text = entry["text"] as? String else { continue }
-            results.append((id: id, text: text))
         }
-        return results
+        return (swaps, results)
     }
 }

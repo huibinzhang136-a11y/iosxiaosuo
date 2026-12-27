@@ -72,6 +72,7 @@ final class ReaderViewModel: ObservableObject {
     // 本地乱码体检与 AI 精校状态
     @Published private(set) var activeChapterQuality: ChapterQualityReport = .clean
     @Published private(set) var isAIProofreading: Bool = false
+    @Published private(set) var aiProgressText: String?
     @Published private(set) var aiLastStatusMessage: String?
 
     // 滚动模式同步令牌
@@ -590,6 +591,7 @@ final class ReaderViewModel: ObservableObject {
             let normKey = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
             originalChaptersBeforeAI.removeValue(forKey: normKey)
             autoFixedURLs.remove(normKey)
+            AIProofreadService.shared.unmarkChapterProofread(urlKey: normKey)
             inspectActiveChapterQuality(allowAutoFix: true)
             showToast("已重新抓取：\(tr(refreshed.title))")
         } catch WebFetchError.verificationRequired(let verifyURL) {
@@ -937,6 +939,24 @@ final class ReaderViewModel: ObservableObject {
 
     // MARK: - 本地乱码检测、AI 精校与编码切换
 
+    var currentHostForAI: String {
+        activeChapter?.host.lowercased() ?? ""
+    }
+
+    var isCurrentHostFullChapterAI: Bool {
+        settingsStore.settings.isFullChapterAIEnabled(forHost: currentHostForAI)
+    }
+
+    func setCurrentHostFullChapterAI(_ enabled: Bool) {
+        let host = currentHostForAI
+        guard !host.isEmpty else { return }
+        settingsStore.update { $0.setFullChapterAI(enabled: enabled, forHost: host) }
+        showToast(enabled ? "已对 \(host) 开启每章自动全章 AI 精校" : "已关闭 \(host) 自动全章 AI 精校")
+        if enabled {
+            inspectActiveChapterQuality(allowAutoFix: true)
+        }
+    }
+
     func inspectActiveChapterQuality(allowAutoFix: Bool) {
         guard let cur = activeChapter else {
             activeChapterQuality = .clean
@@ -949,17 +969,35 @@ final class ReaderViewModel: ObservableObject {
         )
         activeChapterQuality = report
 
-        guard allowAutoFix, report.hasIssues else { return }
+        guard allowAutoFix else { return }
         let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
+        let hasAPIKey = !settingsStore.settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
         if report.kind == .possibleEncodingError {
             showToast("检测到疑似编码乱码，点顶栏 ✨ 可切换 GB18030/Big5 重抓")
             return
         }
+
+        guard hasAPIKey,
+              !autoFixedURLs.contains(key),
+              !AIProofreadService.shared.hasProofreadChapter(urlKey: key),
+              !isAIProofreading else {
+            return
+        }
+
+        // 1. 当前站点已开启「每章自动全章精校」或检出字体换字反爬 → 自动执行全章深度精校
+        if settingsStore.settings.isFullChapterAIEnabled(forHost: cur.host) ||
+            (report.kind == .possibleFontSwap && settingsStore.settings.aiAutoFixOnDetect) {
+            autoFixedURLs.insert(key)
+            Task { [weak self] in
+                await self?.runAIProofread(forceFullChapter: true, silentNoChange: true)
+            }
+            return
+        }
+
+        // 2. 检出局部符号/拼音/水印异常 → 仅校对异常段落
         if report.kind == .localNoiseOrCorruption,
-           settingsStore.settings.aiAutoFixOnDetect,
-           !settingsStore.settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           !autoFixedURLs.contains(key),
-           !isAIProofreading {
+           settingsStore.settings.aiAutoFixOnDetect {
             autoFixedURLs.insert(key)
             Task { [weak self] in
                 await self?.runAIProofread(forceFullChapter: false, silentNoChange: true)
@@ -971,11 +1009,15 @@ final class ReaderViewModel: ObservableObject {
         guard !isAIProofreading, let cur = activeChapter else { return }
         let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
         isAIProofreading = true
+        aiProgressText = forceFullChapter ? "准备全章分批精校…" : "正在分析异常段落…"
         aiLastStatusMessage = nil
-        defer { isAIProofreading = false }
+        defer {
+            isAIProofreading = false
+            aiProgressText = nil
+        }
 
         if !silentNoChange {
-            showToast(forceFullChapter ? "AI 正在深度精校全章…" : "AI 正在修复疑似乱码段落…")
+            showToast(forceFullChapter ? "AI 正在全章深度精校（含字体换字识别）…" : "AI 正在修复疑似乱码段落…")
         }
 
         do {
@@ -983,9 +1025,32 @@ final class ReaderViewModel: ObservableObject {
                 cur,
                 settings: settingsStore.settings,
                 report: activeChapterQuality,
-                forceFullChapter: forceFullChapter
+                forceFullChapter: forceFullChapter,
+                onProgress: { [weak self] current, total in
+                    Task { @MainActor [weak self] in
+                        if total > 1 {
+                            self?.aiProgressText = "精校中（第 \(current)/\(total) 批）…"
+                        } else {
+                            self?.aiProgressText = "AI 精校中…"
+                        }
+                    }
+                }
             )
             guard !isClosed else { return }
+            AIProofreadService.shared.markChapterProofread(urlKey: key)
+
+            let swapSummary: String
+            if !result.detectedSwaps.isEmpty {
+                let pairs = result.detectedSwaps
+                    .sorted { $0.key < $1.key }
+                    .prefix(8)
+                    .map { "\($0.key)→\($0.value)" }
+                    .joined(separator: "、")
+                swapSummary = "（换字：\(pairs)\(result.detectedSwaps.count > 8 ? " 等" : "")）"
+            } else {
+                swapSummary = ""
+            }
+
             if result.fixedCount > 0 {
                 if originalChaptersBeforeAI[key] == nil {
                     originalChaptersBeforeAI[key] = cur
@@ -997,11 +1062,11 @@ final class ReaderViewModel: ObservableObject {
                 await database.saveCachedChapter(result.chapter, bookID: resolvedBookID(for: result.chapter))
                 contentRevision += 1
                 inspectActiveChapterQuality(allowAutoFix: false)
-                let msg = "AI 已修复 \(result.fixedCount) 段乱码/错字（已缓存）"
+                let msg = "AI 已修复 \(result.fixedCount)/\(result.inspectedCount) 段\(swapSummary)"
                 aiLastStatusMessage = msg
                 showToast(msg)
             } else {
-                let msg = "已检查 \(result.inspectedCount) 段，未发现需要修复的内容"
+                let msg = "已全量核对 \(result.inspectedCount) 段，未发现需要修复的错字"
                 aiLastStatusMessage = msg
                 if !silentNoChange {
                     showToast(msg)
@@ -1020,6 +1085,8 @@ final class ReaderViewModel: ObservableObject {
         guard let cur = activeChapter else { return }
         let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
         guard let original = originalChaptersBeforeAI.removeValue(forKey: key) else { return }
+        autoFixedURLs.remove(key)
+        AIProofreadService.shared.unmarkChapterProofread(urlKey: key)
         if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, cur.url) }) {
             chapters[idx] = original
         }
@@ -1053,6 +1120,7 @@ final class ReaderViewModel: ObservableObject {
             let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
             originalChaptersBeforeAI.removeValue(forKey: key)
             autoFixedURLs.remove(key)
+            AIProofreadService.shared.unmarkChapterProofread(urlKey: key)
             if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, cur.url) }) {
                 chapters[idx] = refreshed
             }
